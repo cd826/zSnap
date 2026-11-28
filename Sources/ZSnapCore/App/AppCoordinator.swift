@@ -90,6 +90,8 @@ final class AppCoordinator: NSObject {
         let controller = SelectionOverlayController(
             snapshots: session.snapshots,
             windows: windowList,
+            // 区域截图进入原位调整；长截图选区完成后直接进拼接会话。
+            entersAdjusting: !longCapturePending,
             onFinish: { [weak self] globalRect, snapshot in
                 guard let self else { return }
                 if self.longCapturePending {
@@ -102,6 +104,17 @@ final class AppCoordinator: NSObject {
             },
             onWindowCapture: { [weak self] windowInfo in
                 self?.completeWindowCapture(windowInfo, session: session)
+            },
+            onAdjustingBegin: { [weak self] _, _ in
+                self?.transition(to: .adjusting)
+            },
+            onRegionOutput: { [weak self] action, globalRect, snapshot, annotations in
+                self?.handleRegionOutput(
+                    action,
+                    globalRect: globalRect,
+                    snapshot: snapshot,
+                    annotations: annotations
+                )
             },
             onCancel: { [weak self] in
                 guard let self else { return }
@@ -163,6 +176,114 @@ final class AppCoordinator: NSObject {
             "裁剪完成：\(Int(globalRect.width))×\(Int(globalRect.height)) pt → \(cropped.width)×\(cropped.height) px"
         )
         showEditor(image: cropped, logicalSize: globalRect.size)
+    }
+
+    // MARK: - 原位输出（V1.1）
+
+    /// 调整阶段输出动作：只对当前选区做一次裁剪，复用现有渲染/剪贴板/贴图实现。
+    /// 覆盖层关闭时机由本方法决定（保存取消 → 保持调整状态）。
+    private func handleRegionOutput(
+        _ action: RegionOutputAction,
+        globalRect: CGRect,
+        snapshot: ScreenCaptureService.DisplaySnapshot,
+        annotations: [Annotation]
+    ) {
+        let pixelRect = ImageCoordinateConverter.pixelRect(fromGlobalRect: globalRect, in: snapshot.geometry)
+        guard pixelRect.width > 0, pixelRect.height > 0,
+              let crop = snapshot.image.cropping(to: pixelRect) else {
+            dismissOverlay()
+            transition(to: .idle)
+            presentError("选区裁剪失败（pixelRect=\(pixelRect)）。")
+            return
+        }
+
+        switch action {
+        case .copy:
+            guard let rendered = Self.renderFinal(crop: crop, logicalSize: globalRect.size, annotations: annotations) else {
+                dismissOverlay()
+                transition(to: .idle)
+                presentError("复制失败：无法生成图片。")
+                return
+            }
+            let success = ClipboardService.copyImage(rendered)
+            Log.app.info("原位复制：\(success ? "成功" : "失败", privacy: .public)")
+            dismissOverlay()
+            transition(to: .idle)
+
+        case .save:
+            // 保存面板模态期间覆盖层保持展示（冻结画面作背景）；取消则继续调整。
+            guard let rendered = Self.renderFinal(crop: crop, logicalSize: globalRect.size, annotations: annotations) else {
+                dismissOverlay()
+                transition(to: .idle)
+                presentError("保存失败：无法生成图片。")
+                return
+            }
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.png]
+            panel.nameFieldStringValue = ImageExportService.defaultFileName()
+            let response = panel.runModal()
+            guard response == .OK, let url = panel.url else {
+                Log.app.info("原位保存取消，继续调整")
+                return
+            }
+            do {
+                guard let data = ImageExportService.pngData(rendered) else {
+                    presentError("无法生成 PNG 数据。")
+                    return
+                }
+                try data.write(to: url)
+                Log.app.info("原位保存：\(url.lastPathComponent, privacy: .public)")
+            } catch {
+                presentError("写入文件失败：\(error.localizedDescription)")
+                return
+            }
+            dismissOverlay()
+            transition(to: .idle)
+
+        case .pin:
+            guard let rendered = Self.renderFinal(crop: crop, logicalSize: globalRect.size, annotations: annotations) else {
+                dismissOverlay()
+                transition(to: .idle)
+                presentError("贴图失败：无法生成图片。")
+                return
+            }
+            let screen = ScreenCaptureService.nsscreen(forDisplayID: snapshot.geometry.displayID) ?? NSScreen.main
+            pinManager.createPin(
+                image: rendered,
+                logicalSize: globalRect.size,
+                on: screen,
+                at: CGPoint(x: globalRect.midX, y: globalRect.midY) // 原位贴图：落在选区中心
+            )
+            dismissOverlay()
+            transition(to: .idle)
+
+        case .edit:
+            // 带当前标注进入编辑器窗口（归一化坐标直接兼容）。
+            dismissOverlay()
+            showEditor(image: crop, logicalSize: globalRect.size, annotations: annotations)
+        }
+    }
+
+    private func dismissOverlay() {
+        selectionController?.dismiss()
+        selectionController = nil
+    }
+
+    /// 原图 + 标注统一渲染（与编辑器导出同一实现，所见即所得）。
+    private static func renderFinal(
+        crop: CGImage,
+        logicalSize: CGSize,
+        annotations: [Annotation]
+    ) -> CGImage? {
+        guard !annotations.isEmpty else { return crop }
+        let document = ScreenshotDocument(image: crop, logicalSize: logicalSize)
+        let mosaic = annotations.contains(where: { $0.type == .mosaic })
+            ? MosaicMaker.pixelatedImage(
+                from: crop,
+                blockSize: MosaicMaker.defaultBlockSize(for: CGSize(width: crop.width, height: crop.height))
+            )
+            : nil
+        return ImageExportService.renderedImage(from: document, annotations: annotations, mosaicImage: mosaic)
     }
 
     // MARK: - 窗口截图
@@ -278,7 +399,8 @@ final class AppCoordinator: NSObject {
     // MARK: - 编辑器
 
     /// 截图完成后进入统一编辑器（需求 4.1 / 7.2：普通截图与长截图共用）。
-    private func showEditor(image: CGImage, logicalSize: CGSize) {
+    /// annotations：覆盖层「编辑」handoff 带入的已有标注（V1.1）。
+    private func showEditor(image: CGImage, logicalSize: CGSize, annotations: [Annotation] = []) {
         let document = ScreenshotDocument(image: image, logicalSize: logicalSize)
         let controller = EditorWindowController(
             document: document,
@@ -293,6 +415,9 @@ final class AppCoordinator: NSObject {
                 self.pinManager.createPin(image: pinImage, logicalSize: pinLogicalSize, on: NSApp.keyWindow?.screen)
             }
         )
+        if !annotations.isEmpty {
+            controller.state.restoreAnnotations(annotations)
+        }
         editorController = controller
         transition(to: .editing)
         controller.show()

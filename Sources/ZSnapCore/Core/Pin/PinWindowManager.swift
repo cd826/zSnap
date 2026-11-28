@@ -8,7 +8,7 @@ final class PinWindowManager {
 
     var pinCount: Int { pins.count }
 
-    func createPin(image: CGImage, logicalSize: CGSize, on screen: NSScreen?) {
+    func createPin(image: CGImage, logicalSize: CGSize, on screen: NSScreen?, at point: CGPoint? = nil) {
         let controller = PinWindowController(
             image: image,
             logicalSize: logicalSize,
@@ -16,7 +16,7 @@ final class PinWindowManager {
                 self?.remove(controller)
             }
         )
-        controller.show(on: screen)
+        controller.show(on: screen, at: point)
         pins.append(controller)
         Log.pin.info("创建贴图，当前共 \(self.pins.count) 张")
     }

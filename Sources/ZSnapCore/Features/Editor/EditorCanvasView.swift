@@ -25,6 +25,8 @@ final class EditorCanvasView: NSView {
     private var activeTextField: NSTextField?
     private var pendingTextOrigin: CGPoint?
     private var discardPendingText = false
+    /// 再编辑中的文字标注（nil = 新建输入）。
+    private var editingAnnotationID: UUID?
 
     init(state: EditorState) {
         self.state = state
@@ -262,16 +264,30 @@ final class EditorCanvasView: NSView {
         }
         let point = imagePoint(for: event)
 
+        // 命中已有标注：无论当前何种工具，优先选中并可直接拖动；
+        // 文字标注双击 = 进入再编辑。
+        if let hit = hitTestAnnotation(at: point) {
+            state.selectedAnnotationID = hit.id
+            if hit.type == .text, event.clickCount >= 2 {
+                let origin = hit.normalizedPoints.first.map {
+                    CGPoint(x: $0.x * state.document.pixelSize.width, y: $0.y * state.document.pixelSize.height)
+                } ?? point
+                beginTextInput(at: origin, editing: hit)
+                needsDisplay = true
+                return
+            }
+            movingAnnotation = hit
+            moveOrigin = point
+            state.engine.beginBatch()
+            needsDisplay = true
+            return
+        }
+
+        // 未命中 → 按工具分流。
+        state.selectedAnnotationID = nil
         switch state.tool {
         case .select:
-            if let hit = hitTestAnnotation(at: point) {
-                state.selectedAnnotationID = hit.id
-                movingAnnotation = hit
-                moveOrigin = point
-                state.engine.beginBatch()
-            } else {
-                state.selectedAnnotationID = nil
-            }
+            break // 空白处仅取消选中
         case .text:
             beginTextInput(at: point)
         case .arrow, .rectangle, .ellipse, .mosaic:
@@ -353,9 +369,11 @@ final class EditorCanvasView: NSView {
 
     // MARK: - 文字输入
 
-    private func beginTextInput(at imagePoint: CGPoint) {
+    /// 文字输入：editing = nil 时新建；否则再编辑（预填原文本、位置字号沿用该标注），
+    /// 提交时仅更新文本（清空回车 = 删除该标注）。
+    private func beginTextInput(at imagePoint: CGPoint, editing annotation: Annotation? = nil) {
         guard activeTextField == nil else { return }
-        let fontSizePx = state.currentFontSizePx
+        let fontSizePx = annotation?.fontSize ?? state.currentFontSizePx
         let fieldFontSize = max(10, fontSizePx * displayScale)
         let fieldWidth: CGFloat = 260
         // 高度收紧贴字：避免 NSTextField 垂直居中导致输入所见与最终渲染错位。
@@ -376,13 +394,17 @@ final class EditorCanvasView: NSView {
         field.backgroundColor = .textBackgroundColor
         field.focusRingType = .none
         field.font = NSFont.systemFont(ofSize: fieldFontSize, weight: .medium)
-        field.placeholderString = "输入文字，回车确认"
+        field.placeholderString = annotation == nil ? "输入文字，回车确认" : ""
+        if let text = annotation?.text {
+            field.stringValue = text
+        }
         field.delegate = self
         addSubview(field)
         window?.makeFirstResponder(field)
 
         activeTextField = field
         pendingTextOrigin = imagePoint
+        editingAnnotationID = annotation?.id
         discardPendingText = false
     }
 
@@ -390,11 +412,29 @@ final class EditorCanvasView: NSView {
         guard let field = activeTextField else { return }
         let text = field.stringValue
         let origin = pendingTextOrigin
+        let editingID = editingAnnotationID
         activeTextField = nil
         pendingTextOrigin = nil
+        editingAnnotationID = nil
         field.removeFromSuperview()
 
-        guard !discardPendingText, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        guard !discardPendingText else { return }
+
+        // 再编辑：清空回车 = 删除该标注；否则仅更新文本（保留位置与字号）。
+        if let editingID {
+            guard let annotation = state.engine.annotations.first(where: { $0.id == editingID }) else { return }
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                state.engine.remove(id: editingID)
+            } else {
+                var updated = annotation
+                updated.text = text
+                state.engine.update(updated)
+            }
+            needsDisplay = true
+            return
+        }
+
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let origin else { return }
         state.engine.add(Annotation(
             type: .text,
@@ -412,6 +452,7 @@ final class EditorCanvasView: NSView {
         activeTextField?.removeFromSuperview()
         activeTextField = nil
         pendingTextOrigin = nil
+        editingAnnotationID = nil
         window?.makeFirstResponder(self)
     }
 

@@ -247,6 +247,11 @@ enum AnnotationRenderer {
 
 /// 马赛克数据源：把原图按块缩小（渲染时以 .none 插值放大成块状）。
 enum MosaicMaker {
+    /// 默认块尺寸：随图片大小自适应（编辑器与覆盖层共用同一量纲）。
+    static func defaultBlockSize(for pixelSize: CGSize) -> CGFloat {
+        max(12, min(pixelSize.width, pixelSize.height) / 40)
+    }
+
     static func pixelatedImage(from image: CGImage, blockSize: CGFloat) -> CGImage? {
         guard blockSize >= 1 else { return nil }
         let smallWidth = max(1, Int((CGFloat(image.width) / blockSize).rounded()))

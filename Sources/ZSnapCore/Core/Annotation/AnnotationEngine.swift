@@ -20,6 +20,13 @@ final class AnnotationEngine: ObservableObject {
         annotations.append(annotation)
     }
 
+    /// 批量注入（单条撤销记录）：跨会话迁移标注（覆盖层「编辑」handoff）。
+    func append(_ newAnnotations: [Annotation]) {
+        guard !newAnnotations.isEmpty else { return }
+        pushUndo()
+        annotations.append(contentsOf: newAnnotations)
+    }
+
     func update(_ annotation: Annotation) {
         guard let index = annotations.firstIndex(where: { $0.id == annotation.id }) else { return }
         pushUndo()

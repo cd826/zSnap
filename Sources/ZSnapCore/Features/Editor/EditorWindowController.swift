@@ -5,7 +5,13 @@ import SwiftUI
 /// 普通截图与长截图最终进入同一编辑器（需求 7.2）。
 @MainActor
 final class EditorWindowController: NSWindowController, NSWindowDelegate {
-    private let state: EditorState
+    /// 编辑器状态（协调器在 handoff 时注入覆盖层已画标注）。
+    let state: EditorState
+    /// OCR 会话（V1.1：识别原始截图，不含标注）。
+    let ocrSession = OCRSessionModel()
+    private lazy var ocrPanel = OCRResultPanelController(model: ocrSession)
+    /// 颜色/粗细弹层（Xnip 风格，锚定色点按钮下方）。
+    private lazy var sizePopover = SizeColorPopoverController(model: state)
     private let onClose: () -> Void
     /// 贴图：携带最终渲染图与逻辑尺寸交由协调器创建悬浮窗（需求 6.1）。
     private let onPin: (CGImage, CGSize) -> Void
@@ -34,12 +40,40 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         super.init(window: window)
         window.delegate = self
 
-        let rootView = EditorRootView(state: state, onClose: { [weak window] in
-            window?.performClose(nil)
-        }, onPin: { [weak self] in
-            self?.pinAndClose()
-        })
+        let rootView = EditorRootView(
+            state: state,
+            ocrModel: ocrSession,
+            onOCR: { [weak self] in self?.runOCR() },
+            onClose: { [weak window] in
+                window?.performClose(nil)
+            },
+            onPin: { [weak self] in
+                self?.pinAndClose()
+            },
+            onToolColorAnchor: { [weak self] anchorInWindow in
+                self?.handleToolColorAnchor(anchorInWindow)
+            }
+        )
         window.contentView = NSHostingView(rootView: rootView)
+    }
+
+    /// 工具弹层：锚点非 nil = 显示/移动到该按钮下方；nil = 收起（选择/马赛克工具）。
+    private func handleToolColorAnchor(_ anchorInWindow: CGRect?) {
+        guard let window else { return }
+        guard let anchorInWindow else {
+            sizePopover.hide()
+            return
+        }
+        sizePopover.show(
+            anchor: SwiftUICoordinate.screenRect(fromGlobal: anchorInWindow, in: window),
+            on: window.screen
+        )
+    }
+
+    /// 本地 OCR：识别原始截图（不含标注图层），结果面板浮于编辑器窗口附近。
+    private func runOCR() {
+        ocrSession.start(image: state.document.image)
+        ocrPanel.show(anchorRect: window?.frame, on: window?.screen)
     }
 
     /// 渲染最终图 → 创建贴图 → 关闭编辑器（需求 6.1）。
@@ -68,6 +102,10 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        // 编辑器关闭：取消进行中的识别任务并收起各浮层。
+        ocrSession.cancel()
+        ocrPanel.hide()
+        sizePopover.hide()
         onClose()
     }
 
@@ -95,15 +133,29 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
 
 struct EditorRootView: View {
     @ObservedObject var state: EditorState
+    @ObservedObject var ocrModel: OCRSessionModel
+    let onOCR: () -> Void
     let onClose: () -> Void
     let onPin: () -> Void
+    let onToolColorAnchor: (CGRect?) -> Void
 
     var body: some View {
         VStack(spacing: 0) {
             EditorCanvasRepresentable(state: state)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
-            EditorToolbarView(state: state, onClose: onClose, onPin: onPin)
+            EditorToolbarView(
+                model: state,
+                ocrModel: ocrModel,
+                showsZoom: true,
+                onCopy: { state.copyFinalImage() },
+                onSave: { state.savePNG(parentWindow: nil) },
+                onPin: onPin,
+                onEdit: nil,
+                onOCRTap: onOCR,
+                onCancel: onClose,
+                onToolColorAnchor: onToolColorAnchor
+            )
         }
         .overlay(alignment: .top) {
             if let message = state.statusMessage {
@@ -150,25 +202,42 @@ struct EditorCanvasRepresentable: NSViewRepresentable {
 
 // MARK: - 工具栏
 
-struct EditorToolbarView: View {
-    @ObservedObject var state: EditorState
-    let onClose: () -> Void
+/// 各工具按钮的锚点（窗口坐标、y 向下），供外部弹层锚定到"当前工具按钮正下方"。
+struct ToolButtonAnchorKey: PreferenceKey {
+    static var defaultValue: [EditorTool: CGRect] = [:]
+    static func reduce(value: inout [EditorTool: CGRect], nextValue: () -> [EditorTool: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+/// 编辑器窗口与覆盖层原位编辑共用（ToolbarModel 抽象）。
+/// 覆盖层模式：隐藏缩放组（选区即 1:1），输出按钮增加「编辑」。
+/// 颜色/粗细弹层由外部（NSPanel）承载：选中绘图工具时锚定其按钮正下方（Xnip 交互）。
+struct EditorToolbarView<Model: ToolbarModel>: View {
+    @ObservedObject var model: Model
+    /// OCR 会话状态（识别中按钮转圈并禁用，V1.1 §5.5）。
+    @ObservedObject var ocrModel: OCRSessionModel
+    /// 编辑器模式显示缩放组；覆盖层选区即 1:1，无缩放概念。
+    let showsZoom: Bool
+    let onCopy: () -> Void
+    let onSave: () -> Void
     let onPin: () -> Void
+    /// 覆盖层模式专属：带当前标注进入编辑器窗口（nil = 不显示）。
+    let onEdit: (() -> Void)?
+    let onOCRTap: () -> Void
+    let onCancel: () -> Void
+    /// 工具按钮点击后的弹层锚点：绘图工具 = 该按钮矩形；select/马赛克 = nil（收起弹层）。
+    let onToolColorAnchor: (CGRect?) -> Void
 
-    @State private var showingColorPopover = false
-
-    private static let fontSizeTitles = ["小", "中", "大"]
-    private static let colorNames = ["红色", "橙色", "黄色", "绿色", "蓝色", "白色", "黑色"]
+    @State private var toolAnchors: [EditorTool: CGRect] = [:]
 
     var body: some View {
         HStack(spacing: 12) {
             toolButtons
-            toolbarDivider
-            colorMenuButton
-            widthPicker
-            fontSizePicker
-            toolbarDivider
-            zoomButtons
+            if showsZoom {
+                toolbarDivider
+                zoomButtons
+            }
             toolbarDivider
             historyButtons
             toolbarDivider
@@ -184,7 +253,9 @@ struct EditorToolbarView: View {
     private var zoomButtons: some View {
         HStack(spacing: 4) {
             Button {
-                state.zoomToFit()
+                if let editorState = model as? EditorState {
+                    editorState.zoomToFit()
+                }
             } label: {
                 Image(systemName: "arrow.down.right.and.arrow.up.left")
                     .imageScale(.large)
@@ -194,7 +265,9 @@ struct EditorToolbarView: View {
             .help("适应窗口")
 
             Button {
-                state.zoomToActual()
+                if let editorState = model as? EditorState {
+                    editorState.zoomToActual()
+                }
             } label: {
                 Text("1:1")
                     .font(.system(size: 12, weight: .medium))
@@ -216,142 +289,68 @@ struct EditorToolbarView: View {
         HStack(spacing: 5) {
             ForEach(EditorTool.allCases) { tool in
                 Button {
-                    state.tool = tool
+                    handleToolTap(tool)
                 } label: {
-                    Image(systemName: tool.symbolName)
-                        .imageScale(.large)
-                        .frame(width: 34, height: 30)
+                    // 文字工具用纯字母 A（Xnip 风格），其余用符号图标。
+                    Group {
+                        if tool == .text {
+                            Text("A")
+                                .font(.system(size: 15, weight: .semibold))
+                        } else {
+                            Image(systemName: tool.symbolName)
+                                .imageScale(.large)
+                        }
+                    }
+                    .frame(width: 34, height: 30)
                 }
                 .buttonStyle(.plain)
                 .help("\(tool.displayName)")
                 .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(state.tool == tool ? Color.accentColor.opacity(0.28) : Color.clear)
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(model.tool == tool ? Color.accentColor.opacity(0.28) : Color.clear)
+                        // 上报各工具按钮的窗口坐标（弹层锚定用）。
+                        GeometryReader { geo in
+                            Color.clear.preference(
+                                key: ToolButtonAnchorKey.self,
+                                value: [tool: geo.frame(in: .global)] // SwiftUI 全局 = 窗口坐标（y 向下）
+                            )
+                        }
+                    }
                 )
             }
         }
-    }
-
-    // MARK: 颜色（按钮 + 弹层选色）
-
-    private var colorMenuButton: some View {
-        Button {
-            showingColorPopover = true
-        } label: {
-            HStack(spacing: 4) {
-                RoundedRectangle(cornerRadius: 4)
-                    .fill(Color(red: state.color.red, green: state.color.green, blue: state.color.blue))
-                    .frame(width: 20, height: 20)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 4)
-                            .strokeBorder(Color.primary.opacity(0.3), lineWidth: 1)
-                    )
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .frame(width: 46, height: 30)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("标注颜色")
-        .popover(isPresented: $showingColorPopover, arrowEdge: .bottom) {
-            VStack(spacing: 12) {
-                Text("标准颜色")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                LazyVGrid(columns: Array(repeating: GridItem(.fixed(34)), count: 4), spacing: 8) {
-                    ForEach(Array(RGBAColor.palette.enumerated()), id: \.offset) { index, paletteColor in
-                        Button {
-                            state.color = paletteColor
-                            state.applyColorToSelected()
-                            showingColorPopover = false
-                        } label: {
-                            Circle()
-                                .fill(Color(red: paletteColor.red, green: paletteColor.green, blue: paletteColor.blue))
-                                .frame(width: 26, height: 26)
-                                .overlay(
-                                    Circle().strokeBorder(
-                                        state.color == paletteColor ? Color.accentColor : Color.primary.opacity(0.15),
-                                        lineWidth: state.color == paletteColor ? 2 : 1
-                                    )
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .help(Self.colorNames[index])
-                    }
-                }
-                Divider()
-                HStack(spacing: 8) {
-                    Text("自定义")
-                        .font(.callout)
-                    ColorPicker("", selection: Binding(
-                        get: {
-                            Color(red: state.color.red, green: state.color.green, blue: state.color.blue)
-                        },
-                        set: { newValue in
-                            if let components = newValue.rgbaComponents {
-                                state.color = RGBAColor(
-                                    red: Double(components.r),
-                                    green: Double(components.g),
-                                    blue: Double(components.b)
-                                )
-                                state.applyColorToSelected()
-                            }
-                        }
-                    ), supportsOpacity: false)
-                    .labelsHidden()
-                    .fixedSize()
-                }
-            }
-            .padding(16)
+        .onPreferenceChange(ToolButtonAnchorKey.self) { anchors in
+            let changed = anchors != toolAnchors
+            toolAnchors = anchors
+            // 绘图工具激活期间弹层常驻：按钮位置随选区/布局变化时弹层跟随。
+            guard changed, isColorSizeTool(model.tool), let anchor = anchors[model.tool] else { return }
+            onToolColorAnchor(anchor)
         }
     }
 
-    // MARK: 线宽 / 字号（原生下拉选择）
-
-    private var widthPicker: some View {
-        Picker(selection: Binding(
-            get: { state.lineWidthIndex },
-            set: { newValue in
-                state.lineWidthIndex = newValue
-                state.applyLineWidthToSelected()
-            }
-        )) {
-            ForEach(Array(EditorState.lineWidthPresets.enumerated()), id: \.offset) { index, width in
-                HStack(spacing: 6) {
-                    Capsule()
-                        .fill(Color.primary)
-                        .frame(width: 26, height: 3 + CGFloat(index) * 3)
-                    Text("线宽 \(Int(width)) pt")
-                }
-                .tag(index)
-            }
-        } label: {
-            EmptyView()
+    /// 是否使用颜色/粗细弹层的工具。
+    private func isColorSizeTool(_ tool: EditorTool) -> Bool {
+        switch tool {
+        case .arrow, .rectangle, .ellipse, .text: return true
+        case .select, .mosaic: return false
         }
-        .pickerStyle(.menu)
-        .frame(width: 118)
-        .help("线宽粗细")
     }
 
-    private var fontSizePicker: some View {
-        Picker(selection: Binding(
-            get: { state.fontSizeIndex },
-            set: { newValue in
-                state.fontSizeIndex = newValue
-                state.applyFontSizeToSelected()
+    /// 工具点击：绘图工具（箭头/矩形/椭圆/文字）→ 弹层锚定该按钮下方；
+    /// 选择/马赛克（无颜色粗细语义）→ 收起弹层。
+    /// 注意：绘图工具锚点未就绪时跳过（绝不误发 nil 导致弹层被收起）。
+    private func handleToolTap(_ tool: EditorTool) {
+        model.tool = tool
+        if isColorSizeTool(tool) {
+            if let anchor = toolAnchors[tool] {
+                onToolColorAnchor(anchor)
+            } else {
+                Log.app.notice("工具弹层锚点未就绪：\(tool.rawValue, privacy: .public)")
             }
-        )) {
-            ForEach(Array(EditorState.fontSizePresets.enumerated()), id: \.offset) { index, _ in
-                Text("字号 \(Self.fontSizeTitles[index])").tag(index)
-            }
-        } label: {
-            EmptyView()
+        } else {
+            onToolColorAnchor(nil)
         }
-        .pickerStyle(.menu)
-        .frame(width: 96)
-        .help("文字大小（配合文字工具）")
     }
 
     // MARK: 撤销 / 重做 / 删除
@@ -359,36 +358,36 @@ struct EditorToolbarView: View {
     private var historyButtons: some View {
         HStack(spacing: 5) {
             Button {
-                state.undo()
+                model.undo()
             } label: {
                 Image(systemName: "arrow.uturn.backward")
                     .imageScale(.large)
                     .frame(width: 34, height: 30)
             }
             .buttonStyle(.plain)
-            .disabled(!state.engine.canUndo)
+            .disabled(!model.engine.canUndo)
             .help("撤销 ⌘Z")
 
             Button {
-                state.redo()
+                model.redo()
             } label: {
                 Image(systemName: "arrow.uturn.forward")
                     .imageScale(.large)
                     .frame(width: 34, height: 30)
             }
             .buttonStyle(.plain)
-            .disabled(!state.engine.canRedo)
+            .disabled(!model.engine.canRedo)
             .help("重做 ⇧⌘Z")
 
             Button {
-                state.deleteSelected()
+                model.deleteSelected()
             } label: {
                 Image(systemName: "trash")
                     .imageScale(.large)
                     .frame(width: 34, height: 30)
             }
             .buttonStyle(.plain)
-            .disabled(state.selectedAnnotationID == nil)
+            .disabled(model.selectedAnnotationID == nil)
             .help("删除选中标注 Delete")
         }
     }
@@ -397,16 +396,14 @@ struct EditorToolbarView: View {
 
     private var outputButtons: some View {
         HStack(spacing: 8) {
-            Button {
-                state.copyFinalImage()
-            } label: {
+            ocrButton
+
+            Button(action: onCopy) {
                 Label("复制", systemImage: "doc.on.doc")
             }
             .help("复制最终图片到剪贴板 ⌘C")
 
-            Button {
-                state.savePNG(parentWindow: nil)
-            } label: {
+            Button(action: onSave) {
                 Label("保存", systemImage: "square.and.arrow.down")
             }
             .help("保存 PNG ⌘S")
@@ -416,9 +413,38 @@ struct EditorToolbarView: View {
             }
             .help("创建悬浮置顶贴图（含全部标注）")
 
-            Button("取消", action: onClose)
+            if let onEdit {
+                Button(action: onEdit) {
+                    Label("编辑", systemImage: "pencil.and.outline")
+                }
+                .help("在编辑器窗口中打开（含已画标注）")
+            }
+
+            Button("取消", action: onCancel)
                 .help("关闭编辑器 Esc")
         }
+    }
+
+    // MARK: OCR 入口（V1.1：本地识别，识别中禁用防重复触发）
+
+    private var ocrButton: some View {
+        Button(action: onOCRTap) {
+            Group {
+                if ocrModel.isRecognizing {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(width: 24, height: 26)
+                } else {
+                    Image(systemName: "text.viewfinder")
+                        .imageScale(.large)
+                        .frame(width: 24, height: 26)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(ocrModel.isRecognizing)
+        .help("识别文字（本地 OCR，完全离线）")
     }
 }
 

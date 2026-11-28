@@ -60,7 +60,7 @@ final class PinWindowController: NSWindowController, NSWindowDelegate {
     }
 
     /// 在指定屏幕居中显示（贴图时通常为编辑器所在屏幕）。
-    func show(on screen: NSScreen?) {
+    func show(on screen: NSScreen?, at point: CGPoint? = nil) {
         guard let window else { return }
         let targetScreen = screen ?? NSScreen.main
         // 按目标屏重新核定初始尺寸与缩放。
@@ -73,10 +73,20 @@ final class PinWindowController: NSWindowController, NSWindowDelegate {
         let visible = targetScreen?.visibleFrame
             ?? NSScreen.main?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
-        window.setFrameOrigin(CGPoint(
-            x: visible.midX - initial.width / 2,
-            y: visible.midY - initial.height / 2
-        ))
+        // 指定锚点（如原位贴图 = 选区中心）时以该点放置，钳制在可见区域内。
+        let origin: CGPoint
+        if let point {
+            origin = CGPoint(
+                x: min(max(point.x - initial.width / 2, visible.minX), visible.maxX - initial.width),
+                y: min(max(point.y - initial.height / 2, visible.minY), visible.maxY - initial.height)
+            )
+        } else {
+            origin = CGPoint(
+                x: visible.midX - initial.width / 2,
+                y: visible.midY - initial.height / 2
+            )
+        }
+        window.setFrameOrigin(origin)
         window.orderFrontRegardless()
         Log.pin.info("贴图上屏：\(Int(initial.width))×\(Int(initial.height)) pt @ \(targetScreen?.localizedName ?? "主屏", privacy: .public)")
     }
@@ -347,39 +357,12 @@ private final class PinContentView: NSView {
     }
 
     override func resetCursorRects() {
-        // 四角按对角方向给缩放光标（系统无内置对角光标，用符号图自绘）。
+        // 四角按对角方向给缩放光标（系统无内置对角光标，共用 ResizeCursors 自绘）。
         let radius = Self.cornerHitRadius
-        addCursorRect(CGRect(x: 0, y: bounds.maxY - radius, width: radius, height: radius), cursor: Self.nwseCursor)
-        addCursorRect(CGRect(x: bounds.maxX - radius, y: bounds.minY, width: radius, height: radius), cursor: Self.nwseCursor)
-        addCursorRect(CGRect(x: bounds.maxX - radius, y: bounds.maxY - radius, width: radius, height: radius), cursor: Self.neswCursor)
-        addCursorRect(CGRect(x: 0, y: 0, width: radius, height: radius), cursor: Self.neswCursor)
-    }
-
-    // MARK: 自定义对角缩放光标
-
-    private static let nwseCursor = makeDiagonalCursor(symbol: "arrow.up.left.and.arrow.down.right")
-    private static let neswCursor = makeDiagonalCursor(symbol: "arrow.up.right.and.arrow.down.left")
-
-    private static func makeDiagonalCursor(symbol name: String) -> NSCursor {
-        let size = NSSize(width: 18, height: 18)
-        let image = NSImage(size: size, flipped: false) { _ in
-            guard let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold)) else {
-                return false
-            }
-            // 黑色符号 + 白色柔边，保证深浅背景上都可见。
-            NSGraphicsContext.current?.saveGraphicsState()
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor.white
-            shadow.shadowOffset = .zero
-            shadow.shadowBlurRadius = 2
-            shadow.set()
-            NSColor.black.set()
-            symbol.draw(in: NSRect(x: 2, y: 2, width: 14, height: 14))
-            NSGraphicsContext.current?.restoreGraphicsState()
-            return true
-        }
-        return NSCursor(image: image, hotSpot: NSPoint(x: 9, y: 9))
+        addCursorRect(CGRect(x: 0, y: bounds.maxY - radius, width: radius, height: radius), cursor: ResizeCursors.nwse)
+        addCursorRect(CGRect(x: bounds.maxX - radius, y: bounds.minY, width: radius, height: radius), cursor: ResizeCursors.nwse)
+        addCursorRect(CGRect(x: bounds.maxX - radius, y: bounds.maxY - radius, width: radius, height: radius), cursor: ResizeCursors.nesw)
+        addCursorRect(CGRect(x: 0, y: 0, width: radius, height: radius), cursor: ResizeCursors.nesw)
     }
 
     // MARK: 命中

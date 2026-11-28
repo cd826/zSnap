@@ -110,4 +110,46 @@ final class AnnotationEngineTests: XCTestCase {
         XCTAssertLessThanOrEqual(undoCount, 100)
         XCTAssertEqual(engine.annotations.count, 10, "超出栈容量的最早历史被丢弃")
     }
+
+    // MARK: 批量注入（V1.1 覆盖层 → 编辑器 handoff）
+
+    func testAppendImportsAsSingleUndoEntry() {
+        let engine = AnnotationEngine()
+        let batch = [makeAnnotation(color: .red), makeAnnotation(color: .blue), makeAnnotation(color: .green)]
+
+        engine.append(batch)
+        XCTAssertEqual(engine.annotations.count, 3)
+
+        // 单条撤销记录：一次 undo 全部清空。
+        engine.undo()
+        XCTAssertEqual(engine.annotations.count, 0)
+    }
+
+    func testEditorStateRestoreAnnotationsHandoff() {
+        // 模拟覆盖层 handoff：带标注的裁剪图进入编辑器后标注完整保留。
+        let document = ScreenshotDocument(image: makeSolidImage(), logicalSize: CGSize(width: 100, height: 80))
+        let editorState = EditorState(document: document)
+        let overlayBatch = [makeAnnotation(color: .blue)]
+        editorState.engine.add(overlayBatch[0])
+
+        let newState = EditorState(document: document)
+        newState.restoreAnnotations(overlayBatch)
+
+        XCTAssertEqual(newState.engine.annotations.count, 1)
+        XCTAssertEqual(newState.engine.annotations[0].id, overlayBatch[0].id)
+        XCTAssertEqual(newState.engine.annotations[0].normalizedPoints, overlayBatch[0].normalizedPoints)
+        XCTAssertNotNil(newState.renderFinalImage(), "handoff 后应能正常渲染最终图")
+    }
+
+    /// 1×1 红色像素图。
+    private func makeSolidImage() -> CGImage {
+        let context = CGContext(
+            data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        context.setFillColor(CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
+        return context.makeImage()!
+    }
 }

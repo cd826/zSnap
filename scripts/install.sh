@@ -18,8 +18,17 @@ if [[ ! -d "$APP_SRC" ]]; then
 fi
 
 # 1. 退出正在运行的实例（旧构建或已安装版本）。
+#    osascript quit 可能静默失败；失败时 open 只会激活旧进程而非启动新包，必须校验。
 osascript -e 'quit app "zSnap"' 2>/dev/null || true
-sleep 1
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  pgrep -x zSnap >/dev/null || break
+  sleep 0.5
+done
+if pgrep -x zSnap >/dev/null; then
+  echo "==> 旧实例未响应 quit，强制结束"
+  pkill -x zSnap || true
+  sleep 1
+fi
 
 # 2. 移除旧安装并拷贝新版本。
 #    ditto 保留扩展属性与代码签名，比 cp -R 更可靠。

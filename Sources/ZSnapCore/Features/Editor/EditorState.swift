@@ -38,19 +38,19 @@ enum EditorTool: String, CaseIterable, Identifiable {
 /// 编辑器共享状态：SwiftUI 工具栏与 AppKit 画布之间的唯一数据源。
 /// 标注数据与原始图片严格分离（需求 4.4 / 9.3）。
 @MainActor
-final class EditorState: ObservableObject {
-    /// 线宽档位（逻辑 pt，按图片像素密度换算）。
-    static let lineWidthPresets: [CGFloat] = [2, 4, 6, 8]
-    /// 字号档位（相对图片高度）。
-    static let fontSizePresets: [CGFloat] = [0.020, 0.030, 0.042]
+final class EditorState: ObservableObject, ToolbarModel {
+    /// 尺寸调节范围：线宽对数映射 1→50 pt（V1.1 连续调节）。
+    static let lineWidthRange: (min: CGFloat, max: CGFloat) = (1, 50)
+    /// 字号范围（绝对逻辑 pt，与线宽同量纲：圆钮拖到顶 = 线宽与字号均为 50pt）。
+    static let fontSizePtRange: (min: CGFloat, max: CGFloat) = (8, 50)
 
     let document: ScreenshotDocument
     let engine = AnnotationEngine()
 
     @Published var tool: EditorTool = .select
     @Published var color: RGBAColor = .red
-    @Published var lineWidthIndex = 1
-    @Published var fontSizeIndex = 1
+    /// 拖拽圆钮位置（0~1）；默认对应 4pt 线宽。
+    @Published var sizeT: CGFloat = log(4) / log(50)
     @Published var selectedAnnotationID: UUID?
     /// 绝对显示比例（1 图片像素 = displayScale 屏幕点）。
     @Published private(set) var displayScale: CGFloat = 1
@@ -67,6 +67,11 @@ final class EditorState: ObservableObject {
         self.document = document
     }
 
+    /// 覆盖层「编辑」handoff：带入已画标注（归一化坐标与编辑器直接兼容）。
+    func restoreAnnotations(_ annotations: [Annotation]) {
+        engine.append(annotations)
+    }
+
     // MARK: - 量纲
 
     /// 图片像素 / 逻辑点 比（线宽换算）。
@@ -74,14 +79,26 @@ final class EditorState: ObservableObject {
         document.logicalSize.width > 0 ? document.pixelSize.width / document.logicalSize.width : 2
     }
 
+    /// 当前线宽（逻辑 pt）：sizeT 对数映射 1→50，低段细腻、高段快速。
+    var lineWidthPt: CGFloat {
+        let (minW, maxW) = Self.lineWidthRange
+        let t = max(0, min(1, sizeT))
+        return min(max(minW, pow(maxW, t)), maxW)
+    }
+
     var currentLineWidthPx: CGFloat {
-        let preset = Self.lineWidthPresets[min(lineWidthIndex, Self.lineWidthPresets.count - 1)]
-        return max(1, preset * pixelsPerPoint)
+        max(1, lineWidthPt * pixelsPerPoint)
+    }
+
+    /// 当前字号（绝对 pt，与线宽同用 sizeT 驱动）。
+    var fontSizePt: CGFloat {
+        let (minF, maxF) = Self.fontSizePtRange
+        let t = max(0, min(1, sizeT))
+        return minF + t * (maxF - minF)
     }
 
     var currentFontSizePx: CGFloat {
-        let preset = Self.fontSizePresets[min(fontSizeIndex, Self.fontSizePresets.count - 1)]
-        return max(20, preset * document.pixelSize.height)
+        max(8, fontSizePt * pixelsPerPoint)
     }
 
     var selectedAnnotation: Annotation? {
@@ -135,18 +152,6 @@ final class EditorState: ObservableObject {
         engine.update(selected)
     }
 
-    func applyLineWidthToSelected() {
-        guard var selected = selectedAnnotation, selected.type != .text, selected.type != .mosaic else { return }
-        selected.lineWidth = currentLineWidthPx
-        engine.update(selected)
-    }
-
-    func applyFontSizeToSelected() {
-        guard var selected = selectedAnnotation, selected.type == .text else { return }
-        selected.fontSize = currentFontSizePx
-        engine.update(selected)
-    }
-
     func deleteSelected() {
         guard let id = selectedAnnotationID else { return }
         engine.remove(id: id)
@@ -167,9 +172,10 @@ final class EditorState: ObservableObject {
     func mosaicImage() -> CGImage? {
         guard engine.annotations.contains(where: { $0.type == .mosaic }) else { return nil }
         if mosaicCache == nil {
-            let pixelSize = document.pixelSize
-            let blockSize = max(12, min(pixelSize.width, pixelSize.height) / 40)
-            mosaicCache = MosaicMaker.pixelatedImage(from: document.image, blockSize: blockSize)
+            mosaicCache = MosaicMaker.pixelatedImage(
+                from: document.image,
+                blockSize: MosaicMaker.defaultBlockSize(for: document.pixelSize)
+            )
         }
         return mosaicCache
     }
